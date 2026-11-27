@@ -4,14 +4,43 @@ Reconstruct portfolio balances from executed trades and corporate actions, and f
 
 A backtest can report the right equity every day and still spend a dividend before it is paid. This offline Python library accepts iterables of records or CSV files, computes cash, positions and dividend receivables independently, and compares the balances your backtester exported. Python 3.11+; standard library at runtime.
 
-## Try the two examples
-
-Clone the repository and install it in a Python environment.
+## Install
 
 ```sh
-git clone https://github.com/konrado0/backtest-reconcile.git
+python -m pip install backtest-reconcile
+```
+
+## Find a mismatch in Python
+
+Run this example in a Python session. The account holds 100 shares on the ex-date and earns $1 per share. Its backtester reports the right total equity but makes the dividend available as cash three days early.
+
+```python
+from backtest_reconcile import reconcile_records
+
+report = reconcile_records(
+    initial_cash=0,
+    opening_positions={"ABC": 100},
+    trades=[],
+    actions=[{"action_id": "D1", "symbol": "ABC", "kind": "cash_dividend",
+              "ex_date": "2024-06-04", "pay_date": "2024-06-07", "cash_per_share": "1"}],
+    prices=[{"date": "2024-06-04", "symbol": "ABC", "close": "9", "basis": "raw"}],
+    snapshots=[{"date": "2024-06-04", "cash": "100", "equity": "1000"}],
+)
+
+first = report["first_divergence"]
+print(first["date"], first["fields"]["cash"]["delta"], first["fields"]["equity"]["status"])
+# 2024-06-04 100 match
+```
+
+On June 4, the account has $900 in stock, a $100 dividend receivable and $0 in cash. The $100 cash discrepancy would be invisible in its equity curve.
+
+## Try the CLI on CSV files
+
+For your own export, run `backtest-reconcile path/to/export --initial-cash 10000`. The [example CSV files](https://github.com/konrado0/backtest-reconcile/tree/v0.2.0/examples) are in the repository. To run the two examples after installing with pip, clone their version and run the CLI from the checkout.
+
+```sh
+git clone --depth 1 --branch v0.2.0 https://github.com/konrado0/backtest-reconcile.git
 cd backtest-reconcile
-python -m pip install .
 backtest-reconcile examples/backtrader --initial-cash 10000 --strict
 backtest-reconcile examples/dividend --initial-cash 10000 --snapshots examples/dividend/early_cash.csv
 ```
@@ -28,7 +57,7 @@ First observed mismatch: 2024-06-04
 
 The account held 100 shares before the ex-date and sold them on the ex-date. It earned $100. Those dollars become available on the pay date. Use the default snapshots in the same directory to see the correct balances match. Supplying reported receivables would allow the verifier to compare that field too.
 
-## Check records in Python
+## Start with holdings and a cash deposit
 
 Pass lists or single-pass iterables of mappings directly. This example starts with three shares, deposits cash and buys two more shares that day.
 
