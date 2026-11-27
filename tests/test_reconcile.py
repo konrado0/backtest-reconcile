@@ -177,7 +177,7 @@ P,ABC,cash_takeover,2024-06-07,5""")
         self.assertEqual(report["first_invalid_fill"], {
             "date": "2024-06-05", "trade_id": "B2", "symbol": "XYZ", "reasons": ["insufficient_cash"],
             "cash_before": "9900", "cash_if_applied": "-50", "quantity_before": "0",
-            "quantity_if_applied": "1", "receivables_before": "100"})
+            "quantity_if_applied": "1", "receivables_before": "100", "events": []})
         output = io.StringIO()
         with redirect_stdout(output):
             self.assertEqual(main(args), 1)

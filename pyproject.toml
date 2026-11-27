@@ -11,6 +11,22 @@ requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
 dependencies = []
+keywords = ["backtesting", "reconciliation", "portfolio", "corporate-actions", "quantitative-finance"]
+classifiers = [
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Office/Business :: Financial",
+]
+
+[project.urls]
+Homepage = "https://github.com/konrado0/backtest-reconcile"
+Repository = "https://github.com/konrado0/backtest-reconcile"
+Issues = "https://github.com/konrado0/backtest-reconcile/issues"
+
+[project.optional-dependencies]
+test = ["hypothesis>=6,<7"]
 
 [project.scripts]
 backtest-reconcile = "backtest_reconcile.cli:main"

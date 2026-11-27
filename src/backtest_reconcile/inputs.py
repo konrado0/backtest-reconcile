@@ -1,6 +1,7 @@
-"""CSV input contract for single-currency equity accounts."""
+"""CSV and record inputs for single-currency equity accounts."""
 import csv
 from collections import defaultdict
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date
@@ -59,35 +60,78 @@ class Action:
     withholding: Decimal
 
 
-def validated_rows(reader, required, optional):
-    columns = reader.fieldnames or []
+@dataclass(frozen=True)
+class CashFlow:
+    id: str
+    kind: str
+    change: Decimal
+
+
+@dataclass
+class LedgerInputs:
+    trades: dict
+    actions: dict
+    payments: dict
+    prices: dict
+    snapshots: dict
+    opening: dict
+    flows: dict
+
+
+def check_columns(columns, required, optional):
     missing = set(required) - set(columns)
     extra = set(columns) - set(required) - set(optional)
     if missing or extra or len(columns) != len(set(columns)):
-        raise InputError(f"invalid header {columns!r}; missing={sorted(missing)}, extra={sorted(extra)}")
-    for row in reader:
-        if None in row or None in row.values():
-            raise InputError("wrong number of cells")
-        row = {key: value.strip() for key, value in row.items()}
-        if any(not row[key] for key in required):
-            raise InputError("required field is blank")
-        yield row
+        raise InputError(f"invalid columns {list(columns)!r}; missing={missing}, extra={extra}")
+
+
+def clean_row(row, required):
+    if not isinstance(row, Mapping):
+        raise InputError("expected a mapping of column names to values")
+    cleaned = {}
+    for key, value in row.items():
+        if value is None:
+            cleaned[key] = ""
+        elif isinstance(value, (str, int, Decimal, date)) and not isinstance(value, bool):
+            cleaned[key] = str(value).strip()
+        else:
+            raise InputError(f"{key}: expected text, integer, Decimal or date; got {type(value).__name__}")
+    if any(cleaned[key] == "" for key in required):
+        raise InputError("required field is blank")
+    return cleaned
 
 
 @contextmanager
-def read_rows(path, required, optional=()):
-    # Keep conversion and row-level validation inside this context so API and CLI
-    # errors identify the same input record, including malformed quoted CSV.
+def rows(source, name, required, optional=()):
     reader = None
+    position = 0
+
+    def normalized(items):
+        nonlocal position
+        for position, row in enumerate(items, 1):
+            if reader is None:
+                if not isinstance(row, Mapping):
+                    raise InputError("expected a mapping")
+                check_columns(row, required, optional)
+            elif None in row or None in row.values():
+                raise InputError("wrong number of cells")
+            yield clean_row(row, required)
+
     try:
-        with path.open(encoding="utf-8-sig", newline="") as stream:
-            reader = csv.DictReader(stream, strict=True)
-            yield validated_rows(reader, required, optional)
-    except OSError as error:
-        raise InputError(f"{path.name}: {error}") from error
-    except (ValueError, csv.Error) as error:
-        line = max(1, reader.reader.line_num) if reader is not None else 1
-        raise InputError(f"{path.name}:{line}: {error}") from error
+        if isinstance(source, Path):
+            name = source.name
+            with source.open(encoding="utf-8-sig", newline="") as stream:
+                reader = csv.DictReader(stream, strict=True)
+                check_columns(reader.fieldnames or (), required, optional)
+                yield normalized(reader)
+        else:
+            if isinstance(source, (str, bytes, Mapping)) or source is None:
+                raise InputError("expected an iterable of records")
+            yield normalized(iter(source))
+    except (ValueError, TypeError, OSError, csv.Error) as error:
+        line = max(1, reader.reader.line_num) if reader is not None else position
+        where = f"{name}:{line}" if line else name
+        raise InputError(f"{where}: {error}") from error
 
 
 def unique(seen, key):
@@ -129,12 +173,12 @@ def parse_action(row):
     return Action(row["action_id"], row["symbol"], kind, on, pay, amount, ratio, successor, rate)
 
 
-def portfolio_symbols(trades, actions):
+def portfolio_symbols(trades, actions, opening):
     successors = defaultdict(set)
     for action in actions:
         if action.successor:
             successors[action.symbol].add(action.successor)
-    symbols = {trade.symbol for fills in trades.values() for trade in fills}
+    symbols = set(opening) | {trade.symbol for fills in trades.values() for trade in fills}
     pending = list(symbols)
     while pending:
         new = successors.get(pending.pop(), set()) - symbols
@@ -143,44 +187,58 @@ def portfolio_symbols(trades, actions):
     return symbols
 
 
-def load(directory, snapshots_path):
-    directory = Path(directory)
+def read_trades(source):
     trades = defaultdict(list)
-    actions = defaultdict(list)
-    payments = defaultdict(list)
-    prices = defaultdict(dict)
-    snapshots = {}
-    trade_ids, action_ids, involved = set(), set(), set()
-    with read_rows(directory / "trades.csv", ("date", "trade_id", "symbol", "quantity", "price", "fee")) as records:
+    seen = set()
+    with rows(source, "trades", ("date", "trade_id", "symbol", "quantity", "price", "fee")) as records:
         for row in records:
-            unique(trade_ids, row["trade_id"])
+            unique(seen, row["trade_id"])
             trade = Trade(row["trade_id"], row["symbol"], number(row["quantity"]), number(row["price"]), number(row["fee"]))
             if trade.qty == 0 or trade.price <= 0 or trade.fee < 0:
                 raise InputError(f"{trade.id}: invalid fill quantity, price or fee")
             trades[day(row["date"])].append(trade)
-    supplied = []
-    with read_rows(directory / "corporate_actions.csv", ("action_id", "symbol", "kind"),
-                         ("effective_date", "ex_date", "pay_date", "cash_per_share", "ratio", "successor", "withholding_rate")) as records:
+    return trades
+
+
+def read_actions(source):
+    actions = []
+    seen = set()
+    terms = ("effective_date", "ex_date", "pay_date", "cash_per_share", "ratio", "successor", "withholding_rate")
+    with rows(source, "corporate_actions", ("action_id", "symbol", "kind"), terms) as records:
         for row in records:
             action = parse_action(row)
-            unique(action_ids, action.id)
-            supplied.append(action)
-    relevant = portfolio_symbols(trades, supplied)
+            unique(seen, action.id)
+            actions.append(action)
+    return actions
+
+
+def schedule_actions(supplied, relevant):
+    actions, payments = defaultdict(list), defaultdict(list)
+    involved = set()
     for action in supplied:
         if action.symbol not in relevant:
             continue
         for symbol in filter(None, (action.symbol, action.successor)):
             if (action.on, symbol) in involved:
-                raise InputError(f"corporate_actions.csv: {action.on} {symbol}: overlapping pre-open actions need explicit ordering")
+                raise InputError(f"corporate_actions: {action.on} {symbol}: overlapping pre-open actions need explicit ordering")
             involved.add((action.on, symbol))
         actions[action.on].append(action)
         if action.pay:
             payments[action.pay].append(action)
-    with read_rows(directory / "prices.csv", ("date", "symbol", "close", "basis")) as records:
+    return actions, payments
+
+
+def read_prices(source, price_basis):
+    prices = defaultdict(dict)
+    required = ("date", "symbol", "close")
+    if price_basis is None:
+        required += ("basis",)
+    elif price_basis != "raw":
+        raise InputError("Only raw closing prices are supported")
+    with rows(source, "prices", required, ("basis",)) as records:
         for row in records:
-            on = day(row["date"])
-            symbol = row["symbol"]
-            if row["basis"] != "raw":
+            on, symbol = day(row["date"]), row["symbol"]
+            if (row.get("basis") or price_basis) != "raw":
                 raise InputError(f"{on} {symbol}: only raw closing prices are supported")
             if symbol in prices[on]:
                 raise InputError(f"{on} {symbol}: duplicate closing price")
@@ -188,7 +246,12 @@ def load(directory, snapshots_path):
             if close <= 0:
                 raise InputError(f"{on} {symbol}: closing price must be positive")
             prices[on][symbol] = close
-    with read_rows(snapshots_path, ("date",), BALANCES) as records:
+    return prices
+
+
+def read_snapshots(source):
+    snapshots = {}
+    with rows(source, "snapshots", ("date",), BALANCES) as records:
         for row in records:
             on = day(row["date"])
             if on in snapshots:
@@ -197,6 +260,62 @@ def load(directory, snapshots_path):
             if not values:
                 raise InputError(f"{on}: supply at least one reported balance")
             snapshots[on] = values
-    if not snapshots:
-        raise InputError(f"{snapshots_path.name}: at least one reported snapshot is required")
-    return trades, actions, payments, prices, snapshots
+        if not snapshots:
+            raise InputError("at least one reported snapshot is required")
+    return snapshots
+
+
+def read_opening_positions(source):
+    if isinstance(source, Mapping):
+        source = ({"symbol": s, "quantity": q} for s, q in source.items())
+    opening = {}
+    with rows(source, "opening_positions", ("symbol", "quantity")) as records:
+        for row in records:
+            symbol, quantity = row["symbol"], number(row["quantity"])
+            if symbol in opening or quantity < 0:
+                raise InputError(f"{symbol}: duplicate or negative opening position")
+            opening[symbol] = quantity
+    return opening
+
+
+def read_cash_flows(source):
+    flows, seen = defaultdict(list), set()
+    with rows(source, "cash_flows", ("date", "flow_id", "kind", "amount")) as records:
+        for row in records:
+            flow_id, kind, amount = row["flow_id"], row["kind"], number(row["amount"])
+            unique(seen, flow_id)
+            if kind not in ("deposit", "withdrawal", "interest", "fee"):
+                raise InputError(f"{flow_id}: unknown cash flow kind {kind!r}")
+            if amount == 0 or (kind != "interest" and amount < 0):
+                raise InputError(f"{flow_id}: expected a nonzero signed interest or a positive amount")
+            change = amount.copy_negate() if kind in ("withdrawal", "fee") else amount
+            flows[day(row["date"])].append(CashFlow(flow_id, kind, change))
+    return flows
+
+
+def prepare(trades, actions, prices, snapshots, opening_positions, cash_flows, price_basis, no_corporate_actions=False):
+    reported = read_snapshots(snapshots)
+    if prices is None and any("equity" in balances for balances in reported.values()):
+        raise InputError("Equity snapshots require prices; supply prices.csv or explicit price records")
+    fills = read_trades(trades)
+    opening = read_opening_positions(opening_positions)
+    supplied = read_actions(actions)
+    if no_corporate_actions and supplied:
+        raise InputError("--no-corporate-actions conflicts with a nonempty corporate_actions.csv")
+    effective, payments = schedule_actions(supplied, portfolio_symbols(fills, supplied, opening))
+    return LedgerInputs(fills, effective, payments, read_prices(() if prices is None else prices, price_basis),
+                        reported, opening, read_cash_flows(cash_flows))
+
+
+def load(directory, snapshots_path, price_basis=None, no_corporate_actions=False):
+    directory = Path(directory)
+    def optional_file(name, absent):
+        path = directory / name
+        return path if path.exists() else absent
+
+    actions = directory / "corporate_actions.csv"
+    if no_corporate_actions:
+        actions = optional_file("corporate_actions.csv", ())
+    return prepare(directory / "trades.csv", actions, optional_file("prices.csv", None), snapshots_path,
+                   optional_file("opening_positions.csv", ()), optional_file("cash_flows.csv", ()),
+                   price_basis, no_corporate_actions)

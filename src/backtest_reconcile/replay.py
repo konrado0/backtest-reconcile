@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from decimal import Context, Decimal, DecimalException, ROUND_HALF_EVEN, localcontext
 from pathlib import Path
 
-from .inputs import InputError, ZERO, load, number
+from .inputs import InputError, ZERO, load, number, prepare
 
 
 class ActionConflict(ValueError):
@@ -96,36 +96,59 @@ def compare(on, account, quotes, reported, tolerance, events):
             "positions": {s: str(q) for s, q in sorted(positions.items())}, "unpriced": missing}
 
 
-def reconcile(directory, *, initial_cash, money_tolerance="0.01", snapshots_path=None):
-    """Compare reported EOD money fields. Return a JSON-serializable dictionary.
+def account_settings(initial_cash, money_tolerance):
+    cash, tolerance = number(initial_cash), number(money_tolerance)
+    if cash < 0 or tolerance < 0:
+        raise InputError("Initial cash and tolerance must be nonnegative")
+    return cash, tolerance
 
-    Supply decimal strings, integers or Decimal values. Delta is reported minus
-    reconstructed. Later fills are checked for feasibility. Only supplied
-    end-of-day snapshots can establish balance agreement.
+
+def reconcile(directory, *, initial_cash, money_tolerance="0.01", snapshots_path=None,
+              no_corporate_actions=False, price_basis=None):
+    """Reconcile a directory of CSVs against its reported end-of-day balances."""
+    cash, tolerance = account_settings(initial_cash, money_tolerance)
+    path = Path(snapshots_path) if snapshots_path is not None else Path(directory) / "reported_snapshots.csv"
+    inputs = load(directory, path, price_basis, no_corporate_actions)
+    return replay(inputs, cash, tolerance)
+
+
+def reconcile_records(*, trades, actions, snapshots, initial_cash, prices=None,
+                      opening_positions=(), cash_flows=(), money_tolerance="0.01", price_basis=None):
+    """Reconcile iterables of row mappings. An empty actions iterable declares no actions.
+
+    Prices may be omitted for cash/receivable-only comparisons. Opening positions
+    can also be a symbol-to-quantity mapping. Fills and flows keep input order per day.
     """
+    cash, tolerance = account_settings(initial_cash, money_tolerance)
+    inputs = prepare(trades, actions, prices, snapshots, opening_positions, cash_flows, price_basis)
+    return replay(inputs, cash, tolerance)
+
+
+def trailing_activity(grouped, last_snapshot):
+    dates = sorted(day for day in grouped if day > last_snapshot)
+    if dates:
+        return {"count": sum(len(grouped[day]) for day in dates),
+                "first_date": dates[0].isoformat(), "last_date": dates[-1].isoformat()}
+    return None
+
+
+def replay(inputs, cash, tolerance):
     with localcontext(Context(prec=38, rounding=ROUND_HALF_EVEN)):
         try:
-            cash, tolerance = number(initial_cash), number(money_tolerance)
-            if cash < 0 or tolerance < 0:
-                raise InputError("Initial cash and tolerance must be nonnegative")
-            path = Path(snapshots_path) if snapshots_path is not None else Path(directory) / "reported_snapshots.csv"
-            trades, actions, payments, prices, snapshots = load(directory, path)
-            account = Account(cash)
-            dates = sorted(actions.keys() | payments.keys() | trades.keys() | snapshots.keys())
+            account = Account(cash, positions=defaultdict(Decimal, inputs.opening))
+            dates = sorted(inputs.actions.keys() | inputs.payments.keys() | inputs.trades.keys()
+                           | inputs.flows.keys() | inputs.snapshots.keys())
             reports = []
-            first_bad = first_unknown = invalid_fill = invalid_action = None
-            last = max(snapshots)
-            trailing_dates = sorted(d for d in trades if d > last)
-            trailing = None
-            if trailing_dates:
-                trailing = {"count": sum(len(trades[d]) for d in trailing_dates),
-                            "first_date": trailing_dates[0].isoformat(), "last_date": trailing_dates[-1].isoformat()}
-            horizon = trailing_dates[-1] if trailing_dates else last
+            first_bad = first_unknown = invalid_fill = invalid_action = invalid_flow = None
+            last = max(inputs.snapshots)
+            trailing = trailing_activity(inputs.trades, last)
+            trailing_flows = trailing_activity(inputs.flows, last)
+            horizon = max(last, max(inputs.trades, default=last), max(inputs.flows, default=last))
             for on in dates:
                 if on > horizon:
                     break
                 events = []
-                for action in actions[on]:
+                for action in inputs.actions.get(on, ()):
                     try:
                         affected_holdings = account.apply(action)
                     except ActionConflict as error:
@@ -136,19 +159,31 @@ def reconcile(directory, *, initial_cash, money_tolerance="0.01", snapshots_path
                         events.append({"kind": action.kind, "id": action.id, "symbol": action.symbol})
                 if invalid_action:
                     break
-                for action in payments[on]:
+                for action in inputs.payments.get(on, ()):
                     if action.id in account.claims:
                         account.cash += account.claims.pop(action.id)
                         events.append({"kind": "dividend_payment", "id": action.id, "symbol": action.symbol})
-                for trade in trades[on]:
+                for flow in inputs.flows.get(on, ()):
+                    after = account.cash + flow.change
+                    if after < 0:
+                        invalid_flow = {"date": on.isoformat(), "flow_id": flow.id, "kind": flow.kind,
+                                        "reason": "insufficient_cash", "cash_before": str(account.cash),
+                                        "cash_if_applied": str(after), "events": events.copy()}
+                        break
+                    account.cash = after
+                    events.append({"kind": flow.kind, "id": flow.id, "amount": str(flow.change)})
+                if invalid_flow:
+                    break
+                for trade in inputs.trades.get(on, ()):
                     invalid_fill = account.fill(on, trade)
                     if invalid_fill:
+                        invalid_fill["events"] = events.copy()
                         break
                     events.append({"kind": "fill", "id": trade.id, "symbol": trade.symbol})
                 if invalid_fill:
                     break
-                if on in snapshots:
-                    report = compare(on, account, prices[on], snapshots[on], tolerance, events)
+                if on in inputs.snapshots:
+                    report = compare(on, account, inputs.prices.get(on, {}), inputs.snapshots[on], tolerance, events)
                     reports.append(report)
                     statuses = {check["status"] for check in report["fields"].values()}
                     if "mismatch" in statuses and first_bad is None:
@@ -157,13 +192,14 @@ def reconcile(directory, *, initial_cash, money_tolerance="0.01", snapshots_path
                         first_unknown = report
         except DecimalException as error:
             raise InputError(f"Decimal arithmetic outside supported range: {error}") from error
-    if first_bad or invalid_fill:
+    if first_bad or invalid_fill or invalid_flow:
         status = "mismatch"
-    elif first_unknown or invalid_action or trailing:
+    elif first_unknown or invalid_action or trailing or trailing_flows:
         status = "unresolved"
     else:
         status = "match"
     return {"status": status, "money_tolerance": str(tolerance), "snapshot_count": len(reports),
-            "reported_snapshot_count": len(snapshots), "first_invalid_fill": invalid_fill,
+            "first_invalid_cash_flow": invalid_flow, "trailing_cash_flows": trailing_flows,
+            "reported_snapshot_count": len(inputs.snapshots), "first_invalid_fill": invalid_fill,
             "first_invalid_action": invalid_action, "last_snapshot_date": last.isoformat(), "trailing_fills": trailing,
             "first_divergence": first_bad, "first_unresolved": first_unknown, "snapshots": reports}

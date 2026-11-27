@@ -2,11 +2,11 @@
 
 Reconstruct portfolio balances from executed trades and corporate actions, and find the first snapshot where your backtest disagrees.
 
-A backtest can report the right equity every day and still spend a dividend before it is paid. This Python library reads CSVs offline, computes cash, positions and dividend receivables independently, and compares the balances your backtester exported. Python 3.11+; standard library at runtime.
+A backtest can report the right equity every day and still spend a dividend before it is paid. This offline Python library accepts iterables of records or CSV files, computes cash, positions and dividend receivables independently, and compares the balances your backtester exported. Python 3.11+; standard library at runtime.
 
 ## Try the two examples
 
-Clone the repository and install it in a Python environment:
+Clone the repository and install it in a Python environment.
 
 ```sh
 git clone https://github.com/konrado0/backtest-reconcile.git
@@ -16,7 +16,7 @@ backtest-reconcile examples/backtrader --initial-cash 10000 --strict
 backtest-reconcile examples/dividend --initial-cash 10000 --snapshots examples/dividend/early_cash.csv
 ```
 
-The first command matches four actual Backtrader snapshots, including both trading commissions. The second finds this discrepancy in a hand-calculated example:
+The Backtrader example matches four actual Backtrader snapshots, including both trading commissions. The dividend example finds this discrepancy in a hand-calculated example:
 
 ```text
 First observed mismatch: 2024-06-04
@@ -28,16 +28,41 @@ First observed mismatch: 2024-06-04
 
 The account held 100 shares before the ex-date and sold them on the ex-date. It earned $100. Those dollars become available on the pay date. Use the default snapshots in the same directory to see the correct balances match. Supplying reported receivables would allow the verifier to compare that field too.
 
+## Check records in Python
+
+Pass lists or single-pass iterables of mappings directly. This example starts with three shares, deposits cash and buys two more shares that day.
+
+```python
+from backtest_reconcile import reconcile_records
+
+report = reconcile_records(
+    initial_cash="0",
+    opening_positions={"ABC": 3},
+    cash_flows=[{"date": "2025-01-02", "flow_id": "D1", "kind": "deposit", "amount": "20"}],
+    trades=[{"date": "2025-01-02", "trade_id": "F1", "symbol": "ABC",
+             "quantity": 2, "price": "10", "fee": "0"}],
+    actions=[],
+    prices=[{"date": "2025-01-02", "symbol": "ABC", "close": "11"}],
+    price_basis="raw",
+    snapshots=[{"date": "2025-01-02", "cash": 0, "equity": "55"}],
+)
+assert report["status"] == "match"
+```
+
+Record keys follow the CSV schemas below. Use decimal strings, integers or `Decimal` for numeric inputs and ISO dates or Python `date` objects for session dates. An empty `actions=[]` explicitly declares an empty action history. When checking only cash or receivables, omit `prices`. The report compares each supplied field and lists any holdings with missing marks.
+
 ## Supply an export
 
-Use one directory per account and currency. Provide the starting cash before all input events, with zero starting shares and zero outstanding claims. Fills immediately debit or credit trade-date cash. The prototype supports long-only, fully funded accounts with fractional shares. External deposits, withdrawals, FX, margin, settlement delays and cash in lieu of fractions are outside this model.
+Use one directory per account and currency. Opening cash and quantities apply immediately before the first event in the supplied window. Include only events for that window and start with zero outstanding claims. To check a quarter starting with an unpaid dividend, start the export before its ex-date. Fills immediately debit or credit trade-date cash. The account supports long-only, fully funded fractional shares. FX, margin, settlement delays and cash in lieu of fractions are outside this model.
 
 | CSV | Columns and meaning |
 | --- | --- |
 | `trades.csv` | `date,trade_id,symbol,quantity,price,fee`. Use one row per fill in execution order within the session. Sales have negative quantity. Fees are nonnegative total amounts. |
-| `corporate_actions.csv` | `action_id,symbol,kind` and the terms below. Use a header-only file for an independently established empty action history. |
-| `prices.csv` | `date,symbol,close,basis`. Supply a positive, unadjusted closing price for each open position on snapshot dates. Set `basis` to `raw`. |
+| `corporate_actions.csv` | `action_id,symbol,kind` and the terms below. Use a header-only file or pass `--no-corporate-actions` to declare an empty history. The flag rejects a nonempty file. |
+| `prices.csv` | `date,symbol,close,basis`. Supply a positive, unadjusted closing price for each open position on snapshot dates. Set `basis` to `raw` per row, or use `--price-basis raw` and omit the column. An explicit conflicting basis is rejected. The file is optional if no snapshot reports equity. |
 | `reported_snapshots.csv` | `date` plus any of `cash,equity,receivables`. Every row needs at least one reported balance. Empty optional fields are omitted from comparison. |
+| `opening_positions.csv` (optional) | `symbol,quantity`. One nonnegative opening quantity per security. Omit for a flat start. In Python use the same records or a symbol-to-quantity mapping. |
+| `cash_flows.csv` (optional) | `date,flow_id,kind,amount`. Deposits, withdrawals and standalone fees use positive magnitudes. Interest accepts a signed, nonzero amount. Use kinds `deposit`, `withdrawal`, `fee`, `interest`. Leave trading commissions in the fill fee field. |
 
 Dates are local session dates in `YYYY-MM-DD` format. Use stable security identifiers in the `symbol` field across files, unique fill and action IDs, and decimal text without thousands separators or underscores. Use one currency per account. The verifier uses the price-basis declaration and the supplied event history. A missing event shared by both inputs can go undetected.
 
@@ -54,15 +79,15 @@ Different kinds can share a file. Leave other kinds' terms blank. Supply the dec
 ## Timing and comparison
 
 1. Apply effective actions and dividend entitlements before the session's fills. Action rows and IDs are validated across the input feed. Replay considers traded securities and their merger successors. Overlapping effective actions within that set require explicit ordering and raise an input error. Session event lists include actions affecting holdings and payments of existing claims.
-2. Settle dividends due that day. Process fills in their order within the CSV.
+2. Settle dividends due that day, apply booked cash flows in their input order, then apply fills in their input order. An unaffordable debit stops replay at the flow and is identified in `first_invalid_cash_flow`.
 3. Mark holdings at the raw close. Reconstructed equity equals cash plus receivables plus the marked positions. A missing close or an unresolved delisting makes equity unknown. Cash and receivables can still be compared.
 4. Compare the fields actually reported at end of day. Delta equals reported minus reconstructed. The absolute tolerance is inclusive and defaults to `0.01` in account currency. Use `--money-tolerance` or `--strict` for exact equality. The replay uses a local 38-digit decimal context.
 
 The first balance discrepancy is dated to the earliest **reported snapshot** with a known mismatch. The report includes every compared field, fills and portfolio events from that session. It also identifies the first unresolved comparison independently. A cash-only match describes cash. An equity-only match cannot verify whether a dividend was spendable.
 
-A fill that would require borrowing, selling more shares than held, or trading a terminal security stops replay before that fill. `first_invalid_fill` records the session, fill, symbol, reasons, pre-fill cash and shares, hypothetical post-fill amounts and outstanding receivables. Earlier comparisons remain available. `first_divergence` still refers to a compared end-of-day snapshot. `snapshot_count` counts completed comparisons and `reported_snapshot_count` counts all supplied snapshots.
+A fill that would require borrowing, selling more shares than held, or trading a terminal security stops replay before that fill. `first_invalid_fill` records the session, fill, symbol, reasons, pre-fill cash and shares, hypothetical post-fill amounts outstanding receivables and the earlier events already applied that session. Earlier comparisons remain available. `first_divergence` still refers to a compared end-of-day snapshot. `snapshot_count` counts completed comparisons and `reported_snapshot_count` counts all supplied snapshots.
 
-The report records the last snapshot date. If later fills exist, replay checks their feasibility, including intervening corporate actions and payments. An infeasible fill produces a mismatch. Feasible trailing fills leave the comparison unresolved until an end-of-day snapshot covers them. A scheduled dividend payment beyond the last snapshot alone can leave a legitimate outstanding claim.
+The report records the last snapshot date. If later fills or cash flows exist, replay checks their feasibility, including intervening corporate actions and payments. An infeasible fill or cash flow produces a mismatch. Feasible trailing transactions leave the comparison unresolved until an end-of-day snapshot covers them. A scheduled dividend payment beyond the last snapshot alone can leave a legitimate outstanding claim.
 
 A state conflict affecting shares still held, such as a split after an unresolved delisting, stops replay before the action. `first_invalid_action` identifies it and the report retains earlier comparisons. Status is unresolved unless a mismatch is already known. Once the account holds zero shares of a terminal security, stale actions on it are ignored. Previously earned dividends remain payable and the security remains closed to new fills. Malformed CSV or a missing input file raises `InputError` in Python (CLI exit 2).
 
@@ -77,7 +102,7 @@ report = reconcile("examples/backtrader", initial_cash="10000", money_tolerance=
 print(report["status"], report["snapshot_count"])
 ```
 
-Use `--json` for per-session results and `--version` for the installed version. CLI exit codes are 0 for a match, 1 for a balance mismatch or infeasible fill, 2 for invalid input, and 3 for an unresolved comparison.
+Use `--json` for per-session results and `--version` for the installed version. CLI exit codes are 0 for a match, 1 for a balance mismatch or an infeasible fill or cash flow, 2 for invalid input, and 3 for an unresolved comparison.
 
 ## Reproduce the external export and tests
 
@@ -88,7 +113,8 @@ The four CSVs under `examples/backtrader` came from Backtrader 1.9.78.123 runnin
 python -m pip install backtrader==1.9.78.123
 python examples/export_backtrader.py ./reproduced-backtrader
 
-# Run with the installed verifier, from the source directory
+# From the project root, install the test extra (Hypothesis) and run all tests
+python -m pip install ".[test]"
 python -m unittest discover -s tests -v
 ```
 
