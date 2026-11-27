@@ -19,6 +19,8 @@ BALANCES = ("cash", "equity", "receivables")
 def number(value):
     if isinstance(value, (bool, float)):
         raise InputError(f"Use decimal text for {value!r}")
+    if isinstance(value, str) and "_" in value:
+        raise InputError(f"Underscores are not allowed in decimal values: {value!r}")
     try:
         result = Decimal(value)
     except (TypeError, InvalidOperation) as error:

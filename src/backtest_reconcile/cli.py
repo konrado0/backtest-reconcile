@@ -6,7 +6,7 @@ from . import InputError, __version__, reconcile
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Reconstruct balances and compare reported EOD snapshots.")
+    parser = argparse.ArgumentParser(prog="backtest-reconcile", description="Reconstruct balances and compare reported EOD snapshots.")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("directory", help="directory containing the four input CSVs")
     parser.add_argument("--initial-cash", required=True, help="opening cash before the first event")

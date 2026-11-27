@@ -23,8 +23,11 @@ class Account:
         symbol = action.symbol
         qty = self.positions.get(symbol, ZERO)
         resolves_delisting = symbol in self.awaiting_terms and action.kind in ("merger", "cash_takeover")
-        if (symbol in self.terminal and not resolves_delisting) or action.successor in self.terminal:
+        source_conflict = symbol in self.terminal and not resolves_delisting
+        if qty and (source_conflict or action.successor in self.terminal):
             raise ActionConflict("terminal_security")
+        if source_conflict:
+            return False
         if action.kind == "cash_dividend":
             if qty:
                 self.claims[action.id] = qty * action.amount * (1 - action.withholding)

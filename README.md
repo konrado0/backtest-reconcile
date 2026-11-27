@@ -39,7 +39,7 @@ Use one directory per account and currency. Provide the starting cash before all
 | `prices.csv` | `date,symbol,close,basis`. Supply a positive, unadjusted closing price for each open position on snapshot dates. Set `basis` to `raw`. |
 | `reported_snapshots.csv` | `date` plus any of `cash,equity,receivables`. Every row needs at least one reported balance. Empty optional fields are omitted from comparison. |
 
-Dates are local session dates in `YYYY-MM-DD` format. Use stable security identifiers in the `symbol` field across files, unique fill and action IDs, and decimal text in a consistent currency. The verifier uses the price-basis declaration and the supplied event history. A missing event shared by both inputs can go undetected.
+Dates are local session dates in `YYYY-MM-DD` format. Use stable security identifiers in the `symbol` field across files, unique fill and action IDs, and decimal text without thousands separators or underscores. Use one currency per account. The verifier uses the price-basis declaration and the supplied event history. A missing event shared by both inputs can go undetected.
 
 | Action kind | Required extra columns | Accounting |
 | --- | --- | --- |
@@ -64,7 +64,7 @@ A fill that would require borrowing, selling more shares than held, or trading a
 
 The report records the last snapshot date. If later fills exist, replay checks their feasibility, including intervening corporate actions and payments. An infeasible fill produces a mismatch. Feasible trailing fills leave the comparison unresolved until an end-of-day snapshot covers them. A scheduled dividend payment beyond the last snapshot alone can leave a legitimate outstanding claim.
 
-A state conflict such as a split after final cancellation stops replay before the action. `first_invalid_action` identifies it and the report retains earlier comparisons. Status is unresolved unless a mismatch is already known. Malformed CSV or a missing input file raises `InputError` in Python (CLI exit 2).
+A state conflict affecting shares still held, such as a split after an unresolved delisting, stops replay before the action. `first_invalid_action` identifies it and the report retains earlier comparisons. Status is unresolved unless a mismatch is already known. Once the account holds zero shares of a terminal security, stale actions on it are ignored. Previously earned dividends remain payable and the security remains closed to new fills. Malformed CSV or a missing input file raises `InputError` in Python (CLI exit 2).
 
 Since version 0.1.1, dividend accrual is net when a withholding rate is supplied. Version 0.1.0 accrued a gross claim and recognized tax on payment. An export using gross accounting needs to be interpreted under that convention.
 

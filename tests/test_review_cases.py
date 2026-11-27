@@ -1,9 +1,11 @@
+import subprocess
+import sys
 import unittest
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from backtest_reconcile import InputError, reconcile
+from backtest_reconcile import InputError, __version__, reconcile
 
 
 class ReviewCases(unittest.TestCase):
@@ -101,3 +103,44 @@ class ReviewCases(unittest.TestCase):
                 self.save()
                 with self.assertRaises(InputError):
                     self.replay()
+
+    def test_stale_action_after_sale_keeps_dividend_and_terminal_state(self):
+        self.trades.append("2024-06-04,S1,ABC,-1,9,0")
+        self.actions = ["action_id,symbol,kind,effective_date,ex_date,pay_date,cash_per_share,ratio",
+                        "DIV,ABC,cash_dividend,,2024-06-04,2024-06-07,1,",
+                        "END,ABC,delisting,2024-06-05,,,,",
+                        "OLD,ABC,split,2024-06-06,,,,2"]
+        self.nav.extend(["2024-06-04,99,100", "2024-06-06,99,100", "2024-06-07,100,100"])
+        self.save()
+        report = self.replay()
+        self.assertEqual((report["status"], report["snapshot_count"]), ("match", 4))
+        self.assertIsNone(report["first_invalid_action"])
+        self.assertEqual(report["snapshots"][2]["events"], [])
+        self.assertEqual(report["snapshots"][3]["events"][0]["kind"], "dividend_payment")
+        self.trades.append("2024-06-07,B2,ABC,1,10,0")
+        self.save()
+        self.assertEqual(self.replay()["first_invalid_fill"]["reasons"], ["terminal_security"])
+
+    def test_merger_into_terminal_successor_respects_source_exposure(self):
+        self.actions = ["action_id,symbol,kind,effective_date,ratio,successor",
+                        "D,XYZ,delisting,2024-06-04,,", "M,ABC,merger,2024-06-05,1,XYZ"]
+        self.nav.append("2024-06-05,100,100")
+        self.save()
+        self.assertEqual(self.replay()["first_invalid_action"]["action_id"], "M")
+        self.trades.extend(["2024-06-04,S,ABC,-1,10,0", "2024-06-05,B,ABC,1,10,0"])
+        self.save()
+        report = self.replay()
+        self.assertIsNone(report["first_invalid_action"])
+        self.assertEqual(report["first_invalid_fill"]["reasons"], ["terminal_security"])
+
+    def test_numeric_separators_rejected_in_csv_and_initial_cash(self):
+        self.trades[1] = "2024-06-03,F1,ABC,1,1_0,0"
+        self.save()
+        with self.assertRaisesRegex(InputError, "trades.csv:2"):
+            self.replay()
+        with self.assertRaisesRegex(InputError, "9_000"):
+            reconcile(self.root, initial_cash="9_000")
+
+    def test_module_version_uses_public_command_name(self):
+        command = [sys.executable, "-m", "backtest_reconcile", "--version"]
+        self.assertEqual(subprocess.check_output(command, text=True).strip(), f"backtest-reconcile {__version__}")
