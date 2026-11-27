@@ -87,10 +87,10 @@ D1,ABC,cash_dividend,2024-06-04,2024-06-07,1,0.15""")
 
     def test_inclusive_money_tolerance_and_strict_mode(self):
         file = self.case / "reported_snapshots.csv"
-        write(file, "date,cash\n2024-06-03,9000.01")
+        write(file, "date,cash\n2024-06-03,9000.01\n2024-06-07,10000")
         self.assertEqual(self.run_case()["status"], "match")
         self.assertEqual(self.run_case(money_tolerance="0")["status"], "mismatch")
-        write(file, "date,cash\n2024-06-03,9000.011")
+        write(file, "date,cash\n2024-06-03,9000.011\n2024-06-07,10000")
         self.assertEqual(self.run_case()["status"], "mismatch")
 
     def test_equity_only_cannot_detect_cash_error(self):

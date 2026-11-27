@@ -1,13 +1,13 @@
 import argparse
-import csv
 import json
 import sys
 
-from .replay import reconcile
+from . import InputError, __version__, reconcile
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Reconstruct balances and compare reported EOD snapshots.")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("directory", help="directory containing the four input CSVs")
     parser.add_argument("--initial-cash", required=True, help="opening cash before the first event")
     parser.add_argument("--snapshots", help="alternative reported snapshots CSV")
@@ -20,7 +20,7 @@ def main(argv=None):
         report = reconcile(args.directory, initial_cash=args.initial_cash,
                            money_tolerance="0" if args.strict else args.money_tolerance,
                            snapshots_path=args.snapshots)
-    except (ValueError, OSError, csv.Error) as error:
+    except InputError as error:
         print(f"Invalid input: {error}", file=sys.stderr)
         return 2
     if args.json:
@@ -47,4 +47,13 @@ def main(argv=None):
                   f"outstanding receivables: {fill['receivables_before']}")
             print(f"  Shares: {fill['quantity_before']} -> {fill['quantity_if_applied']} if applied")
             print(f"  Compared {report['snapshot_count']} of {report['reported_snapshot_count']} reported snapshots")
+        action = report["first_invalid_action"]
+        if action:
+            print(f"Replay stopped on {action['date']} at {action['kind']} {action['action_id']} "
+                  f"({action['symbol']}): {action['reason']}")
+            print(f"  Compared {report['snapshot_count']} of {report['reported_snapshot_count']} reported snapshots")
+        trailing = report["trailing_fills"]
+        if trailing:
+            print(f"{trailing['count']} fills after the final reported snapshot ({report['last_snapshot_date']}); "
+                  f"unreconciled dates: {trailing['first_date']} to {trailing['last_date']}")
     return {"match": 0, "mismatch": 1, "unresolved": 3}[report["status"]]

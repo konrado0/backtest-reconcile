@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "backtest-reconcile"
-version = "0.1.1"
+dynamic = ["version"]
 description = "Reconstruct backtest balances and find the first inconsistent snapshot."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -17,3 +17,6 @@ backtest-reconcile = "backtest_reconcile.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.dynamic]
+version = {attr = "backtest_reconcile.__version__"}

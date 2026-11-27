@@ -44,9 +44,9 @@ Dates are local session dates in `YYYY-MM-DD` format. Use stable security identi
 | Action kind | Required extra columns | Accounting |
 | --- | --- | --- |
 | `cash_dividend` | `ex_date,pay_date,cash_per_share` | Shares held entering the ex-date earn a receivable net of the supplied `withholding_rate` (fraction, default zero). The pay date transfers that exact amount from receivables to cash. |
-| `split`, `reverse_split` | `effective_date,ratio` | Multiply shares by the new-shares-per-old-share ratio. |
+| `split`, `reverse_split` | `effective_date,ratio` | Multiply shares by the new-shares-per-old-share ratio. A labeled reverse split requires a ratio strictly between zero and one. |
 | `merger` | `effective_date,ratio,successor` | Convert into successor shares at the supplied ratio. |
-| `cash_takeover` | `effective_date,cash_per_share` | Exchange shares for the stated positive amount credited that day. |
+| `cash_takeover` | `effective_date,cash_per_share` | Exchange shares for the stated nonnegative amount credited that day. Enter an explicit zero only for a confirmed cancellation with zero proceeds. |
 | `delisting` | `effective_date` | Keep the unpriced position visible. A later explicit cash takeover or stock merger can resolve it. |
 
 Different kinds can share a file. Leave other kinds' terms blank. Supply the declared ex-date and payment date for an ordinary cash dividend. Special distributions with due bills require a different entitlement model.
@@ -62,7 +62,11 @@ The first balance discrepancy is dated to the earliest **reported snapshot** wit
 
 A fill that would require borrowing, selling more shares than held, or trading a terminal security stops replay before that fill. `first_invalid_fill` records the session, fill, symbol, reasons, pre-fill cash and shares, hypothetical post-fill amounts and outstanding receivables. Earlier comparisons remain available. `first_divergence` still refers to a compared end-of-day snapshot. `snapshot_count` counts completed comparisons and `reported_snapshot_count` counts all supplied snapshots.
 
-Version 0.1.1 uses net dividend accrual when a withholding rate is supplied. Version 0.1.0 accrued a gross claim and recognized tax on payment. An export using gross accounting needs to be interpreted under that convention.
+The report records the last snapshot date. If later fills exist, replay checks their feasibility, including intervening corporate actions and payments. An infeasible fill produces a mismatch. Feasible trailing fills leave the comparison unresolved until an end-of-day snapshot covers them. A scheduled dividend payment beyond the last snapshot alone can leave a legitimate outstanding claim.
+
+A state conflict such as a split after final cancellation stops replay before the action. `first_invalid_action` identifies it and the report retains earlier comparisons. Status is unresolved unless a mismatch is already known. Malformed CSV or a missing input file raises `InputError` in Python (CLI exit 2).
+
+Since version 0.1.1, dividend accrual is net when a withholding rate is supplied. Version 0.1.0 accrued a gross claim and recognized tax on payment. An export using gross accounting needs to be interpreted under that convention.
 
 The CSV contract compares monetary balances. Reconstructed quantities appear in JSON for inspection. Matching balances can coexist with different per-security quantities. Share quantities are kept at the supplied precision, so even a fractional residual requires a price to value it.
 
@@ -73,7 +77,7 @@ report = reconcile("examples/backtrader", initial_cash="10000", money_tolerance=
 print(report["status"], report["snapshot_count"])
 ```
 
-Use `--json` for all per-session results. CLI exit codes are 0 for a match, 1 for a balance mismatch or infeasible fill under the account model, 2 for invalid input, and 3 when one or more reported fields cannot be reconstructed and there is no known mismatch.
+Use `--json` for per-session results and `--version` for the installed version. CLI exit codes are 0 for a match, 1 for a balance mismatch or infeasible fill, 2 for invalid input, and 3 for an unresolved comparison.
 
 ## Reproduce the external export and tests
 

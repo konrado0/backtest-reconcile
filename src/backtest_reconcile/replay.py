@@ -7,6 +7,10 @@ from pathlib import Path
 from .inputs import InputError, ZERO, load, number
 
 
+class ActionConflict(ValueError):
+    """An action cannot be applied to the current security state."""
+
+
 @dataclass
 class Account:
     cash: Decimal
@@ -20,7 +24,7 @@ class Account:
         qty = self.positions.get(symbol, ZERO)
         resolves_delisting = symbol in self.awaiting_terms and action.kind in ("merger", "cash_takeover")
         if (symbol in self.terminal and not resolves_delisting) or action.successor in self.terminal:
-            raise InputError(f"{action.id}: action references a terminal security")
+            raise ActionConflict("terminal_security")
         if action.kind == "cash_dividend":
             if qty:
                 self.claims[action.id] = qty * action.amount * (1 - action.withholding)
@@ -93,7 +97,8 @@ def reconcile(directory, *, initial_cash, money_tolerance="0.01", snapshots_path
     """Compare reported EOD money fields. Return a JSON-serializable dictionary.
 
     Supply decimal strings, integers or Decimal values. Delta is reported minus
-    reconstructed. Replay ends at the final snapshot or the first infeasible fill.
+    reconstructed. Later fills are checked for feasibility. Only supplied
+    end-of-day snapshots can establish balance agreement.
     """
     with localcontext(Context(prec=38, rounding=ROUND_HALF_EVEN)):
         try:
@@ -105,15 +110,29 @@ def reconcile(directory, *, initial_cash, money_tolerance="0.01", snapshots_path
             account = Account(cash)
             dates = sorted(actions.keys() | payments.keys() | trades.keys() | snapshots.keys())
             reports = []
-            first_bad = first_unknown = invalid_fill = None
+            first_bad = first_unknown = invalid_fill = invalid_action = None
             last = max(snapshots)
+            trailing_dates = sorted(d for d in trades if d > last)
+            trailing = None
+            if trailing_dates:
+                trailing = {"count": sum(len(trades[d]) for d in trailing_dates),
+                            "first_date": trailing_dates[0].isoformat(), "last_date": trailing_dates[-1].isoformat()}
+            horizon = trailing_dates[-1] if trailing_dates else last
             for on in dates:
-                if on > last:
+                if on > horizon:
                     break
                 events = []
                 for action in actions[on]:
-                    if account.apply(action):
+                    try:
+                        affected_holdings = account.apply(action)
+                    except ActionConflict as error:
+                        invalid_action = {"date": on.isoformat(), "action_id": action.id, "kind": action.kind,
+                                          "symbol": action.symbol, "successor": action.successor or None, "reason": str(error)}
+                        break
+                    if affected_holdings:
                         events.append({"kind": action.kind, "id": action.id, "symbol": action.symbol})
+                if invalid_action:
+                    break
                 for action in payments[on]:
                     if action.id in account.claims:
                         account.cash += account.claims.pop(action.id)
@@ -135,7 +154,13 @@ def reconcile(directory, *, initial_cash, money_tolerance="0.01", snapshots_path
                         first_unknown = report
         except DecimalException as error:
             raise InputError(f"Decimal arithmetic outside supported range: {error}") from error
-    status = "mismatch" if first_bad or invalid_fill else "unresolved" if first_unknown else "match"
+    if first_bad or invalid_fill:
+        status = "mismatch"
+    elif first_unknown or invalid_action or trailing:
+        status = "unresolved"
+    else:
+        status = "match"
     return {"status": status, "money_tolerance": str(tolerance), "snapshot_count": len(reports),
             "reported_snapshot_count": len(snapshots), "first_invalid_fill": invalid_fill,
+            "first_invalid_action": invalid_action, "last_snapshot_date": last.isoformat(), "trailing_fills": trailing,
             "first_divergence": first_bad, "first_unresolved": first_unknown, "snapshots": reports}
